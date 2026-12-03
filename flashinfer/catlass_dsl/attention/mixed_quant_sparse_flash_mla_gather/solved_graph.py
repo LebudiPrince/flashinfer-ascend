@@ -146,12 +146,12 @@ _lib = torch.library.Library("qsmla_gather_solved", "DEF")
 _lib.define(
     "attention(Tensor q, Tensor ori, Tensor cmp, Tensor desc, Tensor host_desc, "
     "int ori_addr, int cmp_addr, int o_stride, int o_base, int c_stride, int c_base, "
-    "bool lse=False) -> (Tensor, Tensor)")
+    "bool lse=False, bool full_prefill=False) -> (Tensor, Tensor)")
 
 
 @torch.library.register_fake("qsmla_gather_solved::attention")
 def _fake(q, ori, cmp, desc, host_desc, ori_addr, cmp_addr,
-          o_stride, o_base, c_stride, c_base, lse=False):
+          o_stride, o_base, c_stride, c_base, lse=False, full_prefill=False):
     total = q.shape[0]
     heads = q.shape[1]
     return (q.new_empty((total, heads, 512)),
@@ -160,24 +160,26 @@ def _fake(q, ori, cmp, desc, host_desc, ori_addr, cmp_addr,
 
 @torch.library.impl(_lib, "attention", "PrivateUse1")
 def _run(q, ori, cmp, desc, host_desc, ori_addr, cmp_addr,
-         o_stride, o_base, c_stride, c_base, lse=False):
+         o_stride, o_base, c_stride, c_base, lse=False, full_prefill=False):
     _check(q, desc, host_desc)
     return run_csa_prebuilt(
         q, ori, cmp, desc, host_desc, want_lse=lse, host_dva=True,
         ori_host_address=ori_addr, cmp_host_address=cmp_addr,
-        ori_hot_stride=(o_stride, o_base), cmp_hot_stride=(c_stride, c_base))
+        ori_hot_stride=(o_stride, o_base), cmp_hot_stride=(c_stride, c_base),
+        full_prefill=bool(full_prefill))
 
 
 def attention(q, ori, cmp, desc, host_desc,
               ori_host_address, cmp_host_address,
-              layout_kv="PA_BSND", layer_id=0, lse=False):
+              layout_kv="PA_BSND", layer_id=0, lse=False, full_prefill=False):
     """Launch the fused kernel on prebuilt descriptors (no descriptor pass)."""
     o_stride, o_base = _host_stride(layout_kv, ori, layer_id)
     c_stride, c_base = _host_stride(layout_kv, cmp, layer_id)
     return torch.ops.qsmla_gather_solved.attention(
         q, ori, cmp, desc, host_desc,
         int(ori_host_address), int(cmp_host_address),
-        int(o_stride), int(o_base), int(c_stride), int(c_base), bool(lse))
+        int(o_stride), int(o_base), int(c_stride), int(c_base), bool(lse),
+        bool(full_prefill))
 
 
 __all__ = ["attention", "pack_descriptors"]

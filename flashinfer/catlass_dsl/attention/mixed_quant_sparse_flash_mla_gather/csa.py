@@ -625,7 +625,8 @@ def run_csa(q, ori, ori_table, ori_lengths, offsets, cmp, cmp_table, indices,
 
 def run_csa_prebuilt(q, ori, cmp, desc, host_desc, scale=None, want_lse=False,
                      host_dva=True, ori_host_address=None, cmp_host_address=None,
-                     ori_hot_stride=None, cmp_hot_stride=None, total=None):
+                     ori_hot_stride=None, cmp_hot_stride=None, total=None,
+                     full_prefill=False):
     """Launch the fused CSA kernel on descriptors built outside this call.
 
     Used by the model-graph entry: `desc` (Hot rows) and `host_desc` (Host rows)
@@ -668,7 +669,8 @@ def run_csa_prebuilt(q, ori, cmp, desc, host_desc, scale=None, want_lse=False,
     host_tensors = (dummy, dummy, host_desc)
     tensors = (q_use, ori.view(torch.uint8), cmp.view(torch.uint8), desc, out_full, lse_full,
                guard_ws) + host_tensors
-    static_args = (bool(want_lse), False, True, bool(host_dva), bool(strided_hot), int(kernel_heads))
+    static_args = (bool(want_lse), bool(full_prefill), True, bool(host_dva),
+                   bool(strided_hot), int(kernel_heads))
     key = (id(csa_fixed_kernel), str(q.device), *static_args)
     scalar_args = (tla.Float32(scale), tla.Int32(rows), tla.Int32(1 + slots // 128),
                    tla.Int64(int(ori_host_address or 0)),
