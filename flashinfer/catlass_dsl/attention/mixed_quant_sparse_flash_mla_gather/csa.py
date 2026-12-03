@@ -143,12 +143,12 @@ def csa_fixed_kernel(q: tla.Tensor, ori: tla.Tensor, cmp: tla.Tensor, indices: t
         carried = task != tla.arch.block_idx()
         carry_next = next_task < rows
         slot_base = ((task-tla.arch.block_idx())//stride_q * 17) % base.KV_SLOTS
-        prefix = base._mode2_query_prefix(bufs, (slot_base+2)%base.KV_SLOTS, carried)
+        prefix = base._mode2_query_prefix(bufs, (slot_base+2)%base.KV_SLOTS, carried, m)
         if not carried:
-            base._mode2_fetch_query(sync, q_l1, prefix, q, task)
+            base._mode2_fetch_query(sync, q_l1, prefix, q, task, m)
             base._csa_copy_descriptors(sync, indices, resolved, task*2176, 2176)
         if not carried:
-            base._mode2_install_query(sync, bufs, prefix)
+            base._mode2_install_query(sync, bufs, prefix, m)
         if tla.const_expr(not full_prefill):
             base._csa_init_fixed_decode(sync, bufs, lse, m // 2, 0, False, guard)
         base._csa_stream_tiles(sync, bufs, q, q_l1, cmp, resolved, weights, out, lse, guard, scale,
@@ -459,8 +459,9 @@ def run_csa(q, ori, ori_table, ori_lengths, offsets, cmp, cmp_table, indices,
     heads = int(q.shape[1])
     if heads not in (8, 16, 32, 64):
         raise ValueError('Expected 8/16/32/64 query heads')
-    # The kernel's validated M is 64; smaller head counts are zero-padded and sliced.
-    kernel_heads = heads if os.environ.get("MQLS_TRUE_HEADS") == "1" else 64
+    # Kernel M tracks the real head count (H=8 maps to the cube minimum M=16).
+    # Set MQLS_PAD_HEADS=1 to fall back to the validated M=64 padded path.
+    kernel_heads = (16 if heads == 8 else heads) if os.environ.get("MQLS_PAD_HEADS") != "1" else 64
     if heads != kernel_heads:
         q_use = q.new_zeros((total, kernel_heads, q.shape[2]))
         q_use[:, :heads].copy_(q)
@@ -638,7 +639,9 @@ def run_csa_prebuilt(q, ori, cmp, desc, host_desc, scale=None, want_lse=False,
     heads = int(q.shape[1])
     if heads not in (8, 16, 32, 64):
         raise ValueError('Expected 8/16/32/64 query heads')
-    kernel_heads = heads if os.environ.get("MQLS_TRUE_HEADS") == "1" else 64
+    # Kernel M tracks the real head count (H=8 maps to the cube minimum M=16).
+    # Set MQLS_PAD_HEADS=1 to fall back to the validated M=64 padded path.
+    kernel_heads = (16 if heads == 8 else heads) if os.environ.get("MQLS_PAD_HEADS") != "1" else 64
     if heads != kernel_heads:
         q_use = q.new_zeros((rows, kernel_heads, q.shape[2]))
         q_use[:, :heads].copy_(q)

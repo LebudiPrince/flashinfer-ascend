@@ -409,12 +409,24 @@ def alloc_buffers(
         output_elements = (KV_BLOCK // 2 + 1) * HEAD_DIM // 2
     # The fixed pass holds raw KV across the whole allocation. Replay uses
     # the front for PV and the tail for one raw-record chunk.
+    #
+    # Three raw-record banks of KV_BLOCK // 4 records each live in this
+    # buffer on every path (_csa_stream_tiles / _mode2_query_range). That
+    # footprint does not scale with the query row count, so keep it as a
+    # floor: otherwise H<64 (fewer rows) makes the banks spill into the
+    # following buffers.
+    raw_bank_words = 3 * (KV_BLOCK // 4) * _MODE2_UB_RECORD_BYTES // 4
+    output_elements = builtins.max(output_elements, raw_bank_words)
     raw_tail_words = _DECODE_RAW_ROWS * HEAD_DIM // 2 if split_decode_k else 0
     ub_otmp_full = _take_ub(ub_arena, output_elements + raw_tail_words, tla.Float32, 256)
     ub_o = _take_ub(ub_arena, half * HEAD_DIM, tla.Float32, 256)
     # Adjacent packed buffers use odd row strides.
     pack_rows = 2 * half + 1 if split_decode_k else half
-    ub_o16 = _take_ub(ub_arena, pack_rows * HEAD_DIM, dtype_in, 256)
+    # `_mode2_pack_records` always stages _MODE2_GATHER_ROWS rows x
+    # _MODE2_QUERY_DIM columns (pitch +1) here, independently of the query
+    # rows, so reserve that fixed footprint as well.
+    packed_stage = _MODE2_QUERY_DIM * (_MODE2_GATHER_ROWS + 1)
+    ub_o16 = _take_ub(ub_arena, builtins.max(pack_rows * HEAD_DIM, packed_stage), dtype_in, 256)
     sink_len = half if sink_cap is None else sink_cap
     ub_sink = _take_ub(ub_arena, sink_len, tla.Float32, 256)
     ub_max = _take_ub(ub_arena, half * 2 + stat_pad, tla.Float32, 256)
@@ -609,7 +621,12 @@ VL = 64
 @tla.jit
 def _ub_p(bufs, rows):
     ub_rm = _matrix_tensor(bufs.ub_p, rows, KV_BLOCK, KV_BLOCK, 1)
-    return tla.make_tensor_like(bufs.ub_p, ub_rm, tla.arch.zN)
+    # The packed P store keeps `rows` dense rows per K column block. When a
+    # subcore owns fewer than 16 rows (M < 32) that is not a whole zN fractal,
+    # so the UB side must be tagged zNUnAlign for the UB->L1 route; tagging it
+    # zN makes the copy walk 16-row fractals and skips the tight tail rows.
+    tag = tla.arch.zNUnAlign if rows % 16 else tla.arch.zN
+    return tla.make_tensor_like(bufs.ub_p, ub_rm, tag)
 
 
 @tla.jit
@@ -1974,7 +1991,7 @@ def _mode2_value_tiles(
             tla.copy(v_l0, values)
             if tla.const_expr(index == 0):
                 if preload:
-                    _mode2_load_prob(sync, bufs, prob_l0_free)
+                    _mode2_load_prob(sync, bufs, prob_l0_free, m=m)
             _signal_pipe(ready)
             tla.mmad(output, p_l0, v_l0, init_c=first)
             tla.set_flag(free)
@@ -2246,7 +2263,7 @@ def _csa_qk_panels(
             tla.set_flag(free)
             if tla.const_expr(prob_l0_free is not None and issue == 4):
                 if has_value:
-                    _mode2_load_prob(sync, bufs, prob_l0_free, (slot + KV_SLOTS - 1) % KV_SLOTS)
+                    _mode2_load_prob(sync, bufs, prob_l0_free, (slot + KV_SLOTS - 1) % KV_SLOTS, m)
         _signal_pipe(sync.s_mm_ready)
         _wait_both_aiv(sync.s_free, tla.arch.FIX)
         tla.copy(
@@ -2460,8 +2477,8 @@ def _csa_stream_tiles(
                 # Stage the next query there while the final value tiles run.
                 with tla.cube():
                     tla.set_flag(sync.q_l0a_free)
-                prefix = _mode2_query_prefix(bufs, (slot_base + tiles - 1) % KV_SLOTS, True)
-                _mode2_fetch_query(sync, q_l1, prefix, q, next_task)
+                prefix = _mode2_query_prefix(bufs, (slot_base + tiles - 1) % KV_SLOTS, True, m)
+                _mode2_fetch_query(sync, q_l1, prefix, q, next_task, m)
                 with tla.vector():
                     _signal_pipe(sync.bc_v2m)
                 _csa_copy_descriptors(sync, indices, resolved + 256, next_task*2176 + 256, 1920)
@@ -2473,11 +2490,12 @@ def _csa_stream_tiles(
                 swap_last_bank = (_MODE2_TOPK // KV_BLOCK) % 2 != 0
                 _mode2_value_tiles(
                     sync, bufs, value_key_slot, False, swap_last_bank, prob_l0_free, True, right_ready, right_free,
+                    m=m,
                 )
             elif (step % 2 != 0) != final_step:
-                _mode2_value_tiles(sync, bufs, value_key_slot, step == 2, True, prob_l0_free, final_step)
+                _mode2_value_tiles(sync, bufs, value_key_slot, step == 2, True, prob_l0_free, final_step, m=m)
             else:
-                _mode2_value_tiles(sync, bufs, value_key_slot, step == 2, False, prob_l0_free, final_step)
+                _mode2_value_tiles(sync, bufs, value_key_slot, step == 2, False, prob_l0_free, final_step, m=m)
             with tla.cube():
                 _set_both_aiv(sync.kv_l1_free, tla.arch.MTE1)
             if not early_guard:
@@ -2489,7 +2507,7 @@ def _csa_stream_tiles(
                         _mode2_install_query(sync, bufs, next_score_prefix, m)
                         _csa_qk_panels(sync, bufs, q_l1, (slot_base + tiles) % KV_SLOTS, m=m)
                     if tla.const_expr(split_output):
-                        _mode2_consume_output_halves(sync, bufs, out, lse, task, right_ready, right_free, want_lse)
+                        _mode2_consume_output_halves(sync, bufs, out, lse, task, right_ready, right_free, want_lse, m, heads)
                     else:
                         _csa_pv_update(
                             sync, bufs, out, lse, task, m, m // 2, 0,
@@ -2502,14 +2520,16 @@ def _csa_stream_tiles(
         if tiles % 2 != 0:
             _mode2_value_tiles(
                 sync, bufs, last_slot, tiles == 1, True, prob_l0_free, True, right_ready, right_free,
+                m=m,
             )
         else:
             _mode2_value_tiles(
                 sync, bufs, last_slot, tiles == 1, False, prob_l0_free, True, right_ready, right_free,
+                m=m,
             )
         with tla.cube():
             _set_both_aiv(sync.kv_l1_free, tla.arch.MTE1)
-        _mode2_consume_output_halves(sync, bufs, out, lse, task, right_ready, right_free, want_lse)
+        _mode2_consume_output_halves(sync, bufs, out, lse, task, right_ready, right_free, want_lse, m, heads)
 
 
 @tla.jit
